@@ -32,15 +32,22 @@ impl SwaggerModule {
     /// Optional operation metadata is indexed by (HTTP method, resolved path).
     pub async fn create_document(
         app: &NestApplication,
-        config: Value,
+        mut config: Value,
         metadata: &BTreeMap<(String, String), Value>,
     ) -> Result<Value, String> {
         app.init().await?;
+        let mut schemas = serde_json::Map::new();
         let mut controller = SwaggerController::new("/");
         for route in app.getRoutes().iter() {
-            if let Some(operation) = document_route(route, metadata)? {
+            if let Some(operation) = document_route(route, metadata, &mut schemas)? {
                 controller = controller.with_route(operation);
             }
+        }
+        if !schemas.is_empty() {
+            let target = &mut config["components"]["schemas"];
+            if target.is_null() { *target = json!({}); }
+            let target = target.as_object_mut().ok_or("expected a schema map")?;
+            for (name, schema) in schemas { target.entry(name).or_insert(schema); }
         }
         Ok(crate::openapi::SwaggerModule::createDocument(
             config,
@@ -71,6 +78,7 @@ impl SwaggerModule {
 fn document_route(
     route: &ResolvedRoute,
     metadata: &BTreeMap<(String, String), Value>,
+    schemas: &mut serde_json::Map<String, Value>,
 ) -> Result<Option<SwaggerRoute>, String> {
     if !matches!(
         route.method.as_str(),
@@ -114,6 +122,7 @@ fn document_route(
         });
         declared.extend(params);
     }
+    crate::native_swagger_scanner::apply_crud_models(route, operation, schemas)?;
     Ok(Some(SwaggerRoute::new(
         path,
         &route.method,

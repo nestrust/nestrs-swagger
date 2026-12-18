@@ -1,6 +1,6 @@
 [package]
 name = "nestrs-swagger"
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 rust-version = "1.90"
 description = "Generate an OpenAPI document from Nest Rust routes"
@@ -15,7 +15,7 @@ name = "nest_swagger"
 path = "index.rs"
 
 [dependencies]
-swagger-macros = { package = "nestrs-swagger-macros", version = "0.1.3" }
+swagger-macros = { package = "nestrs-swagger-macros", version = "0.1.4" }
 yaml-rust2 = "0.10"
 utoipa-swagger-ui = { version = "9", optional = true, default-features = false, features = ["vendored", "debug-embed"] }
 utoipa = { version = "5", features = ["preserve_order"] }

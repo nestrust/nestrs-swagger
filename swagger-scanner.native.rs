@@ -440,6 +440,7 @@ pub(crate) fn scanApplication(
     let prefix = format!("/{}", prefix.trim_matches('/'));
     let exclusions = cfg.getGlobalPrefixOptions().exclude;
     let versioning = cfg.getVersioningOptions();
+    let mut schemas = options.schemas.clone();
     let mut paths = json!({});
     let mut link_targets = HashMap::new();
     let mut shared_security: HashMap<(String, String), Vec<Option<Vec<Value>>>> = HashMap::new();
@@ -682,6 +683,7 @@ pub(crate) fn scanApplication(
                 .expect("operation is an object")
                 .extend(metadata);
         }
+        apply_crud_models(route, operation.as_object_mut().ok_or("expected a route operation")?, &mut schemas)?;
         let method_name = route.method.to_ascii_lowercase();
         let methods: &[&str] = if all {
             &[
@@ -777,7 +779,7 @@ pub(crate) fn scanApplication(
     for paths in [&mut paths, &mut webhooks, &mut webhook_paths] {
         addModelLinks(paths, &model_links);
     }
-    let mut scanned = json!({"paths":paths,"components":{"schemas":options.schemas}});
+    let mut scanned = json!({"paths":paths,"components":{"schemas":schemas}});
     if !named_webhooks.is_empty() {
         scanned["webhooks"] = webhooks;
         scanned["webhookPaths"] = webhook_paths;
@@ -990,4 +992,74 @@ fn addModelLinks(paths: &mut Value, links: &HashMap<String, Map<String, Value>>)
             }
         }
     }
+}
+
+// The bridge is metadata-only: Swagger does not depend on the CRUD runtime.
+pub(crate) fn apply_crud_models(
+    route: &ResolvedRoute,
+    operation: &mut serde_json::Map<String, Value>,
+    schemas: &mut serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    let Some(MetadataValue::String(raw)) = route.methodMetadata("crud:openapi") else {
+        return Ok(());
+    };
+    let models: Value = serde_json::from_str(&raw).map_err(|err| format!("Invalid CRUD metadata: {err}"))?;
+    let status = route.handler.status.unwrap_or(if route.method == "POST" { 201 } else { 200 });
+    merge_crud_models(&models, status, operation, schemas)
+}
+
+fn merge_crud_models(
+    models: &Value,
+    status: u16,
+    operation: &mut serde_json::Map<String, Value>,
+    schemas: &mut serde_json::Map<String, Value>,
+) -> Result<(), String> {
+    for kind in ["request", "response"] {
+        let model = &models[kind];
+        if model.is_null() || (kind == "response" && status == 204) {
+            continue;
+        }
+        let name = model["name"].as_str().ok_or("Missing CRUD schema name")?;
+        let components = model["schemas"].as_object().ok_or("Missing CRUD components")?;
+        if !components.contains_key(name) {
+            return Err(format!("Missing CRUD component {name}"));
+        }
+        for (key, schema) in components {
+            if let Some(existing) = schemas.get(key) {
+                if existing != schema {
+                    return Err(format!("Conflicting CRUD component {key}"));
+                }
+            } else {
+                schemas.insert(key.clone(), schema.clone());
+            }
+        }
+        let escaped = name.replace('~', "~0").replace('/', "~1");
+        let content = json!({"application/json":{"schema":{"$ref":format!("#/components/schemas/{escaped}")}}});
+        if kind == "request" {
+            operation.entry("requestBody").or_insert_with(|| json!({"required":true,"content":content}));
+        } else if let Some(responses) = operation.get_mut("responses").and_then(Value::as_object_mut) {
+            let entry = responses.entry(status.to_string()).or_insert_with(|| json!({"description":"Success"}));
+            if let Some(response) = entry.as_object_mut() {
+                if !response.contains_key("$ref") {
+                    response.entry("content").or_insert(content);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn crud_models_preserve_explicit_content_and_no_content_status() {
+    let model = json!({"name":"Row","schemas":{"Row":{"type":"object"}}});
+    let models = json!({"request":model,"response":model});
+    let mut schemas = serde_json::Map::new();
+    let mut op = json!({"responses":{"201":{"description":"Created","content":{"text/plain":{}}}}});
+    merge_crud_models(&models, 201, op.as_object_mut().unwrap(), &mut schemas).unwrap();
+    assert_eq!(op["requestBody"]["content"]["application/json"]["schema"]["$ref"], "#/components/schemas/Row");
+    assert_eq!(op["responses"]["201"]["content"], json!({"text/plain":{}}));
+    let mut empty = json!({"responses":{"204":{}}});
+    merge_crud_models(&models, 204, empty.as_object_mut().unwrap(), &mut schemas).unwrap();
+    assert!(empty["responses"]["204"].get("content").is_none());
 }
